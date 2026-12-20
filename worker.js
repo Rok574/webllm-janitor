@@ -239,6 +239,7 @@ const PAGE = String.raw`<!doctype html>
     <div id="dev" style="color:var(--mute);font-size:.9rem"></div>
     <label for="sel">Model (sorted by memory use, recommended one is preselected)</label>
     <select id="sel"></select>
+    <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="compat" style="width:auto"> Compatibility mode (try this if models fail)</label>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
     </div>
@@ -311,7 +312,7 @@ let hasGPU = !!navigator.gpu, hasF16 = false;
 if (hasGPU) {
   try {
     const ad = await navigator.gpu.requestAdapter();
-    if (!ad) hasGPU = false; else hasF16 = ad.features.has("shader-f16");
+    if (!ad) hasGPU = false; else hasF16 = ad.features.has("shader-f16") && localStorage.getItem("wl_compat") !== "1";
   } catch (e) { hasGPU = false; }
 }
 // Memory budgets in MB. Phones get a small one so the tab does not get killed.
@@ -334,6 +335,8 @@ const all = (webllm.prebuiltAppConfig.model_list || []).filter((m) => {
   return (m.vram_required_MB || 0) <= BUDGET_LIST;
 }).sort((a, b) => (a.vram_required_MB || 0) - (b.vram_required_MB || 0));
 
+$("compat").checked = localStorage.getItem("wl_compat") === "1";
+$("compat").onchange = () => { localStorage.setItem("wl_compat", $("compat").checked ? "1" : "0"); localStorage.removeItem("wl_model"); location.reload(); };
 const sel = $("sel");
 let pick = null;
 for (const m of all) {
@@ -357,7 +360,9 @@ $("go").onclick = async () => {
   $("bar").hidden = false; $("bar").value = 0;
   try {
     if (engine) { try { await engine.unload(); } catch (e) {} engine = null; }
+    const appConfig = Object.assign({}, webllm.prebuiltAppConfig, { useIndexedDBCache: isIOS });
     engine = await webllm.CreateMLCEngine(id, {
+      appConfig,
       initProgressCallback: (p) => { $("bar").value = p.progress || 0; $("prog").textContent = p.text || ""; },
     });
     loadedId = id; localStorage.setItem("wl_model", id);
@@ -370,7 +375,13 @@ $("go").onclick = async () => {
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
     log("Loaded " + id);
   } catch (e) {
-    $("prog").textContent = "Could not load: " + (e && e.message || e) + " Try a smaller model.";
+    const msg = String((e && (e.name ? e.name + ": " : "") + (e.message || e)) || e);
+    let hint = " Try the smallest model in the list.";
+    if (/quota|storage|cache/i.test(msg)) hint = " Safari ran out of storage or blocked it. Turn off Private Browsing and free some space.";
+    else if (/device|lost|adapter|memory|allocate|buffer/i.test(msg)) hint = " The GPU ran out of memory. Close other tabs and pick a smaller model, or tick Compatibility mode.";
+    else if (/fetch|network|load failed/i.test(msg)) hint = " The download was blocked or interrupted. Check your connection and try again.";
+    $("prog").textContent = "Could not load. " + msg + hint;
+    log("Load failed: " + msg);
     $("pModel").textContent = "model: failed"; $("pModel").className = "pill bad";
     engine = null;
   }
