@@ -239,12 +239,18 @@ const PAGE = String.raw`<!doctype html>
     <div id="dev" style="color:var(--mute);font-size:.9rem"></div>
     <label for="sel">Model (sorted by memory use, recommended one is preselected)</label>
     <select id="sel"></select>
+    <div id="listNote" style="color:var(--mute);font-size:.85rem;margin-top:6px"></div>
     <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="compat" style="width:auto"> Compatibility mode (try this if models fail)</label>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
     </div>
     <progress id="bar" max="1" value="0" hidden></progress>
     <div id="prog"></div>
+  </section>
+
+  <section>
+    <h2>Content</h2>
+    <label style="display:flex;gap:10px;align-items:flex-start;color:var(--ink);margin:0"><input type="checkbox" id="adult" style="width:auto;margin-top:4px"> <span>Allow mature (18+) roleplay<br><span style="color:var(--mute);font-size:.85rem">Adults only. You will be asked to confirm your age. Some models may still refuse on their own.</span></span></label>
   </section>
 
   <section>
@@ -271,6 +277,7 @@ import * as webllm from "https://esm.run/@mlc-ai/web-llm";
 const $ = (id) => document.getElementById(id);
 const CTX = 4096; // default WebLLM context for most prebuilt models
 const MAX_OUT = 1024;
+const ADULT_NOTE = "The user is an adult (18+) who has opted in to mature fiction. Mature and sexual themes between adult fictional characters are allowed in this roleplay. Never write sexual content involving anyone under 18. Stay in character.";
 
 // ---- API key (auto generated, saved on this device) ----
 function makeKey(){
@@ -337,19 +344,45 @@ const all = (webllm.prebuiltAppConfig.model_list || []).filter((m) => {
 
 $("compat").checked = localStorage.getItem("wl_compat") === "1";
 $("compat").onchange = () => { localStorage.setItem("wl_compat", $("compat").checked ? "1" : "0"); localStorage.removeItem("wl_model"); location.reload(); };
+const adultBox = $("adult");
+adultBox.checked = localStorage.getItem("wl_adult") === "1";
+adultBox.onchange = () => {
+  if (adultBox.checked) {
+    if (!confirm("Mature content is for adults only. Are you 18 or older?")) { adultBox.checked = false; return; }
+    localStorage.setItem("wl_adult", "1");
+  } else { localStorage.removeItem("wl_adult"); }
+  buildList();
+};
 const sel = $("sel");
-let pick = null;
-for (const m of all) {
-  const gb = ((m.vram_required_MB || 0) / 1024).toFixed(1);
-  const o = document.createElement("option");
-  o.value = m.model_id;
-  const risky = (m.vram_required_MB || 0) > BUDGET_PICK;
-  o.textContent = m.model_id.replace(/-MLC$/, "") + "  (" + gb + " GB)" + (risky ? "  - heavy" : "");
-  sel.appendChild(o);
-  if (!risky) pick = m.model_id;
+// Models that are tuned for roleplay or are lightly restricted. Mainstream
+// Llama / Gemma / Phi instruct models usually refuse mature content, so they are hidden in mature mode.
+const MATURE_OK = /hermes|mistral|tinyllama|smollm|qwen/i;
+const MATURE_NO = /math|coder|deepseek|guard/i;
+function buildList(){
+  const adult = localStorage.getItem("wl_adult") === "1";
+  let list = all;
+  let note = "";
+  if (adult) {
+    const f = all.filter((m) => MATURE_OK.test(m.model_id) && !MATURE_NO.test(m.model_id));
+    if (f.length) { list = f; note = "Mature mode: showing models that are less likely to refuse."; if (isMobile) note += " Phones only fit small models, which are weaker at roleplay. A laptop can run Hermes 3 or Mistral 7B."; }
+    else note = "No lightly restricted models fit this device, so all models are shown. Expect refusals.";
+  }
+  $("listNote").textContent = note;
+  const prev = sel.value || localStorage.getItem("wl_model");
+  sel.innerHTML = "";
+  let pick = null;
+  for (const m of list) {
+    const gb = ((m.vram_required_MB || 0) / 1024).toFixed(1);
+    const o = document.createElement("option");
+    o.value = m.model_id;
+    const risky = (m.vram_required_MB || 0) > BUDGET_PICK;
+    o.textContent = m.model_id.replace(/-MLC$/, "") + "  (" + gb + " GB)" + (risky ? "  - heavy" : "");
+    sel.appendChild(o);
+    if (!risky) pick = m.model_id;
+  }
+  if (prev && list.some((m) => m.model_id === prev)) sel.value = prev; else if (pick) sel.value = pick;
 }
-const saved = localStorage.getItem("wl_model");
-if (saved && all.some((m) => m.model_id === saved)) sel.value = saved; else if (pick) sel.value = pick;
+buildList();
 
 // ---- Engine ----
 let engine = null, loadedId = null;
@@ -361,10 +394,23 @@ $("go").onclick = async () => {
   try {
     if (engine) { try { await engine.unload(); } catch (e) {} engine = null; }
     const appConfig = Object.assign({}, webllm.prebuiltAppConfig, { useIndexedDBCache: isIOS });
-    engine = await webllm.CreateMLCEngine(id, {
-      appConfig,
-      initProgressCallback: (p) => { $("bar").value = p.progress || 0; $("prog").textContent = p.text || ""; },
-    });
+    for (let attempt = 1; ; attempt++) {
+      try {
+        engine = await webllm.CreateMLCEngine(id, {
+          appConfig,
+          initProgressCallback: (p) => { $("bar").value = p.progress || 0; $("prog").textContent = p.text || ""; },
+        });
+        break;
+      } catch (err) {
+        const em = String((err && err.message) || err);
+        if (attempt < 3 && /fetch|network|load failed/i.test(em)) {
+          $("prog").textContent = "Download interrupted. Retrying (" + (attempt + 1) + "/3)...";
+          await new Promise((r) => setTimeout(r, 2000));
+          continue;
+        }
+        throw err;
+      }
+    }
     loadedId = id; localStorage.setItem("wl_model", id);
     $("pModel").textContent = "model: " + id.replace(/-MLC$/, "");
     $("pModel").className = "pill ok";
@@ -379,7 +425,7 @@ $("go").onclick = async () => {
     let hint = " Try the smallest model in the list.";
     if (/quota|storage|cache/i.test(msg)) hint = " Safari ran out of storage or blocked it. Turn off Private Browsing and free some space.";
     else if (/device|lost|adapter|memory|allocate|buffer/i.test(msg)) hint = " The GPU ran out of memory. Close other tabs and pick a smaller model, or tick Compatibility mode.";
-    else if (/fetch|network|load failed/i.test(msg)) hint = " The download was blocked or interrupted. Check your connection and try again.";
+    else if (/fetch|network|load failed/i.test(msg)) hint = " The download was blocked. Turn off content blockers and extensions for this site (the shield icon in the address bar), turn off Private Relay or VPN, then try again.";
     $("prog").textContent = "Could not load. " + msg + hint;
     log("Load failed: " + msg);
     $("pModel").textContent = "model: failed"; $("pModel").className = "pill bad";
@@ -445,6 +491,7 @@ function prep(body){
   const budget = CTX - maxTok - 48;
   let sysText = sys.join("\n\n");
   if (est(sysText) > budget * 0.6) sysText = sysText.slice(0, Math.floor(budget * 0.6 * 3));
+  if (localStorage.getItem("wl_adult") === "1") sysText += (sysText ? "\n\n" : "") + ADULT_NOTE;
   let used = est(sysText);
   const kept = [];
   for (let i = rest.length - 1; i >= 0; i--) {
