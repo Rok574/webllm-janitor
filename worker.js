@@ -243,6 +243,7 @@ const PAGE = String.raw`<!doctype html>
     <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="compat" style="width:auto"> Compatibility mode (try this if models fail)</label>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
+      <button class="ghost" id="probe">Test connection</button>
     </div>
     <progress id="bar" max="1" value="0" hidden></progress>
     <div id="prog"></div>
@@ -432,6 +433,33 @@ $("go").onclick = async () => {
     engine = null;
   }
   $("go").disabled = false; sel.disabled = false;
+};
+
+// ---- Connection test: shows which download address is blocked ----
+$("probe").onclick = async () => {
+  const m = all.find((x) => x.model_id === sel.value);
+  if (!m) return;
+  const base = String(m.model).replace(/\/+$/, "");
+  const checks = [
+    ["Hugging Face", "https://huggingface.co/api/models/mlc-ai/mlc-llm-config"],
+    ["Model config", base + "/resolve/main/mlc-chat-config.json"],
+    ["Model weights", base + "/resolve/main/params_shard_0.bin"],
+    ["Model engine file", m.model_lib],
+  ];
+  $("probe").disabled = true;
+  const lines = [];
+  for (const [label, url] of checks) {
+    $("prog").textContent = "Testing " + label + "...";
+    try {
+      const r = await fetch(url, { method: "HEAD", cache: "no-store" });
+      lines.push(label + ": " + (r.ok || r.status === 404 ? "reachable" : "HTTP " + r.status));
+    } catch (e) {
+      lines.push(label + ": BLOCKED");
+    }
+  }
+  $("prog").textContent = lines.join("  |  ");
+  log("Test: " + lines.join(", "));
+  $("probe").disabled = false;
 };
 
 // ---- Keep screen on ----
