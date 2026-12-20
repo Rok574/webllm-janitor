@@ -170,6 +170,7 @@ export class Relay {
         },
       });
       req.signal.addEventListener("abort", () => { if (alive) { abort(); end(); } });
+      write("data: " + JSON.stringify({ id: "chatcmpl-" + id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: this.model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] }) + "\n\n");
       send({ type: "req", id, body });
       return new Response(readable, {
         headers: { ...CORS, "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" },
@@ -300,7 +301,8 @@ const PAGE = String.raw`<!doctype html>
 import * as webllm from "https://esm.run/@mlc-ai/web-llm";
 
 const $ = (id) => document.getElementById(id);
-const CTX = 4096; // default WebLLM context for most prebuilt models
+let CTX = 4096; // updated per model when it loads
+function ctxFor(id){ const m = all.find((x) => x.model_id === id); const r = m && /ctx(\d+)k/i.exec(String(m.model_lib || "")); return r ? parseInt(r[1], 10) * 1024 : 4096; }
 const MAX_OUT = 1024;
 const ADULT_NOTE = "The user is an adult (18+) who has opted in to mature fiction. Mature and sexual themes between adult fictional characters are allowed in this roleplay. Never write sexual content involving anyone under 18. Stay in character.";
 
@@ -412,7 +414,7 @@ function buildList(){
 buildList();
 
 // ---- Engine ----
-let engine = null, loadedId = null;
+let engine = null, loadedId = null, lastCfg = null;
 $("go").onclick = async () => {
   const id = sel.value;
   if (!id) return;
@@ -427,6 +429,7 @@ $("go").onclick = async () => {
     const appConfig = Object.assign({}, webllm.prebuiltAppConfig, { model_list: modelList, useIndexedDBCache: isIOS });
     for (let attempt = 1; ; attempt++) {
       try {
+        lastCfg = appConfig;
         engine = await webllm.CreateMLCEngine(id, {
           appConfig,
           initProgressCallback: (p) => { $("bar").value = p.progress || 0; $("prog").textContent = p.text || ""; },
@@ -442,7 +445,7 @@ $("go").onclick = async () => {
         throw err;
       }
     }
-    loadedId = id; localStorage.setItem("wl_model", id);
+    loadedId = id; localStorage.setItem("wl_model", id); CTX = ctxFor(id);
     $("pModel").textContent = "model: " + id.replace(/-MLC$/, "");
     $("pModel").className = "pill ok";
     $("prog").textContent = "Ready. Janitor AI can use it now.";
@@ -450,7 +453,7 @@ $("go").onclick = async () => {
     sendHello();
     keepAwake();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
-    log("Loaded " + id);
+    log("Loaded " + id + " (context " + CTX + " tokens)");
   } catch (e) {
     const msg = String((e && (e.name ? e.name + ": " : "") + (e.message || e)) || e);
     let hint = " Try the smallest model in the list.";
@@ -538,14 +541,14 @@ document.addEventListener("visibilitychange", () => {
 const aborted = new Set();
 let chain = Promise.resolve();
 function onRelay(m){
-  if (m.type === "abort") { aborted.add(m.id); if (engine) try { engine.interruptGenerate(); } catch (e) {} return; }
+  if (m.type === "abort") { aborted.add(m.id); if (engine && current === m.id) try { engine.interruptGenerate(); } catch (e) {} return; }
   if (m.type === "req") chain = chain.then(() => run(m.id, m.body)).catch(() => {});
 }
 const out = (o) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
 const est = (s) => Math.ceil(s.length / 3);
 
 function prep(body){
-  const maxTok = Math.min(body.max_tokens > 0 ? body.max_tokens : 512, MAX_OUT);
+  const maxTok = Math.min(body.max_tokens > 0 ? body.max_tokens : 512, MAX_OUT, Math.floor(CTX / 3));
   const flat = (c) => typeof c === "string" ? c : Array.isArray(c) ? c.map((p) => (p && p.text) || "").join("") : String(c == null ? "" : c);
   const sys = [], rest = [];
   for (const m of body.messages || []) {
@@ -575,23 +578,40 @@ function prep(body){
   return p;
 }
 
+let current = null;
 async function run(id, body){
+  if (aborted.has(id)) { aborted.delete(id); out({ type: "done", id }); return; }
   if (!engine) { out({ type: "error", id, message: "No model loaded on the device. Open the Worker page and press Download and start." }); return; }
+  current = id;
   log("Request " + (body.messages ? body.messages.length : 0) + " msgs");
-  try {
-    const stream = await engine.chat.completions.create(prep(body));
-    let n = 0;
-    for await (const chunk of stream) {
-      if (aborted.has(id)) { try { engine.interruptGenerate(); } catch (e) {} break; }
-      n++;
-      out({ type: "chunk", id, data: JSON.stringify(chunk) });
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const stream = await engine.chat.completions.create(prep(body));
+      let n = 0;
+      for await (const chunk of stream) {
+        if (aborted.has(id)) { try { engine.interruptGenerate(); } catch (e) {} break; }
+        n++;
+        out({ type: "chunk", id, data: JSON.stringify(chunk) });
+      }
+      log("Done, " + n + " chunks");
+      out({ type: "done", id });
+      break;
+    } catch (e) {
+      const em = String((e && e.message) || e);
+      if (attempt === 1 && /dispos|lost|invalid/i.test(em) && loadedId && lastCfg) {
+        log("Resetting engine after: " + em);
+        try {
+          try { await engine.unload(); } catch (x) {}
+          engine = await webllm.CreateMLCEngine(loadedId, { appConfig: lastCfg });
+          continue;
+        } catch (x) { log("Reset failed: " + ((x && x.message) || x)); }
+      }
+      log("Error: " + em);
+      out({ type: "error", id, message: em });
+      break;
     }
-    log("Done, " + n + " chunks");
-    out({ type: "done", id });
-  } catch (e) {
-    log("Error: " + (e && e.message || e));
-    out({ type: "error", id, message: String(e && e.message || e) });
   }
+  current = null;
   aborted.delete(id);
 }
 </script>
