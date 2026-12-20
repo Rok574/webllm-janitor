@@ -351,8 +351,9 @@ if (hasGPU) {
 }
 // Memory budgets in MB. Phones get a small one so the tab does not get killed.
 const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(ua));
-const BUDGET_PICK = isMobile ? (isIOS ? 1000 : (mem && mem <= 4 ? 900 : 1500)) : (mem && mem <= 4 ? 2500 : 6000);
-const BUDGET_LIST = isMobile ? 2200 : 12000;
+const isIPad = /iPad/i.test(ua) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(ua));
+const BUDGET_PICK = isMobile ? (isIOS ? (isIPad ? 2000 : 1000) : (mem && mem <= 4 ? 900 : 1500)) : (mem && mem <= 4 ? 2500 : 6000);
+const BUDGET_LIST = isMobile ? (isIPad ? 3500 : 2200) : 12000;
 $("dev").textContent = (isMobile ? "Phone/tablet" : "Laptop/desktop") + (mem ? ", about " + mem + "+ GB RAM" : "") +
   ", " + (hasGPU ? "WebGPU ready" + (hasF16 ? " (fast f16)" : " (compat mode)") : "no WebGPU");
 if (!hasGPU) {
@@ -414,6 +415,19 @@ function buildList(){
 buildList();
 
 // ---- Engine ----
+async function ctxFromConfig(rec, viaWorker){
+  try {
+    let base = String(rec.model).replace(/\/+$/, "");
+    if (viaWorker) base = base.replace("https://huggingface.co/", location.origin + "/hf/");
+    const r = await fetch(base + "/resolve/main/mlc-chat-config.json");
+    const j = await r.json();
+    let c = j.context_window_size;
+    if (!(c > 0)) c = j.sliding_window_size > 0 ? j.sliding_window_size : 0;
+    const o = rec.overrides && rec.overrides.context_window_size;
+    if (o > 0) c = o;
+    return c > 0 ? c : null;
+  } catch (e) { return null; }
+}
 let engine = null, loadedId = null, lastCfg = null;
 $("go").onclick = async () => {
   const id = sel.value;
@@ -446,6 +460,10 @@ $("go").onclick = async () => {
       }
     }
     loadedId = id; localStorage.setItem("wl_model", id); CTX = ctxFor(id);
+    { const rec = all.find((x) => x.model_id === id);
+      const c = rec ? await ctxFromConfig(rec, viaWorker) : null;
+      if (c) CTX = Math.min(CTX, c);
+      if (/TinyLlama/i.test(id)) CTX = Math.min(CTX, 2048); }
     $("pModel").textContent = "model: " + id.replace(/-MLC$/, "");
     $("pModel").className = "pill ok";
     $("prog").textContent = "Ready. Janitor AI can use it now.";
@@ -556,7 +574,7 @@ function prep(body){
     if (m.role === "system") sys.push(c);
     else rest.push({ role: m.role === "assistant" ? "assistant" : "user", content: c });
   }
-  const budget = CTX - maxTok - 48;
+  const budget = Math.min(CTX - maxTok - 48, Math.floor(CTX * 0.7));
   let sysText = sys.join("\n\n");
   if (est(sysText) > budget * 0.6) sysText = sysText.slice(0, Math.floor(budget * 0.6 * 3));
   if (localStorage.getItem("wl_adult") === "1") sysText += (sysText ? "\n\n" : "") + ADULT_NOTE;
@@ -604,7 +622,14 @@ async function run(id, body){
           try { await engine.unload(); } catch (x) {}
           engine = await webllm.CreateMLCEngine(loadedId, { appConfig: lastCfg });
           continue;
-        } catch (x) { log("Reset failed: " + ((x && x.message) || x)); }
+        } catch (x) {
+          log("GPU crashed, reloading page");
+          localStorage.setItem("wl_autoload", "1");
+          out({ type: "error", id, message: "The GPU crashed on the device. The page is reloading and will reload the model. Try again in about 30 seconds." });
+          current = null; aborted.delete(id);
+          setTimeout(() => location.reload(), 1200);
+          return;
+        }
       }
       log("Error: " + em);
       out({ type: "error", id, message: em });
@@ -613,6 +638,12 @@ async function run(id, body){
   }
   current = null;
   aborted.delete(id);
+}
+
+// After a GPU crash the page reloads itself and loads the (cached) model again.
+if (localStorage.getItem("wl_autoload") === "1") {
+  localStorage.removeItem("wl_autoload");
+  if (hasGPU) setTimeout(() => $("go").click(), 600);
 }
 </script>
 </body>
