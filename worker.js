@@ -266,8 +266,18 @@ const PAGE = String.raw`<!doctype html>
     <div id="listNote" style="color:var(--mute);font-size:.85rem;margin-top:6px"></div>
     <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="compat" style="width:auto"> Compatibility mode (try this if models fail)</label>
     <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="viaWorker" style="width:auto"> Download through my Worker (use if Hugging Face is blocked)</label>
+    <label for="plim">Prompt limit (lower is steadier on phones and tablets)</label>
+    <select id="plim">
+      <option value="500">500 tokens</option>
+      <option value="1000">1000 tokens</option>
+      <option value="1500">1500 tokens</option>
+      <option value="2000">2000 tokens</option>
+      <option value="3000">3000 tokens</option>
+      <option value="0">Auto (model maximum)</option>
+    </select>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
+      <button class="ghost" id="testchat">Test a short chat</button>
       <button class="ghost" id="probe">Test connection</button>
     </div>
     <progress id="bar" max="1" value="0" hidden></progress>
@@ -372,6 +382,9 @@ const all = (webllm.prebuiltAppConfig.model_list || []).filter((m) => {
 
 $("compat").checked = localStorage.getItem("wl_compat") === "1";
 $("compat").onchange = () => { localStorage.setItem("wl_compat", $("compat").checked ? "1" : "0"); localStorage.removeItem("wl_model"); location.reload(); };
+function plimVal(){ const v = localStorage.getItem("wl_plim"); return v === null ? (isIOS ? 1000 : 0) : (parseInt(v, 10) || 0); }
+$("plim").value = String(plimVal());
+$("plim").onchange = () => localStorage.setItem("wl_plim", $("plim").value);
 $("viaWorker").checked = localStorage.getItem("wl_proxy") === "1";
 $("viaWorker").onchange = () => localStorage.setItem("wl_proxy", $("viaWorker").checked ? "1" : "0");
 const adultBox = $("adult");
@@ -520,6 +533,25 @@ $("probe").onclick = async () => {
   $("probe").disabled = false;
 };
 
+// ---- Short chat test: does the model run at all on this device? ----
+$("testchat").onclick = async () => {
+  if (!engine) { $("prog").textContent = "Load a model first."; return; }
+  $("testchat").disabled = true;
+  $("prog").textContent = "Testing a short chat...";
+  const t0 = performance.now();
+  try {
+    const r = await engine.chat.completions.create({ messages: [{ role: "user", content: "Say hello in five words." }], max_tokens: 24, temperature: 0.7 });
+    const txt = ((r.choices[0].message && r.choices[0].message.content) || "").trim();
+    $("prog").textContent = "Short chat works (" + Math.round(performance.now() - t0) + " ms): " + txt;
+    log("Short chat OK");
+  } catch (e) {
+    const em = String((e && e.message) || e);
+    $("prog").textContent = "Short chat failed: " + em + (/dispos|lost/i.test(em) ? " The GPU crashed. Reload this page." : "");
+    log("Short chat failed: " + em);
+  }
+  $("testchat").disabled = false;
+};
+
 // ---- Keep screen on ----
 let lock = null;
 async function keepAwake(){
@@ -574,7 +606,9 @@ function prep(body){
     if (m.role === "system") sys.push(c);
     else rest.push({ role: m.role === "assistant" ? "assistant" : "user", content: c });
   }
-  const budget = Math.min(CTX - maxTok - 48, Math.floor(CTX * 0.7));
+  let budget = Math.min(CTX - maxTok - 48, Math.floor(CTX * 0.7));
+  const lim = plimVal();
+  if (lim > 0) budget = Math.min(budget, lim);
   let sysText = sys.join("\n\n");
   if (est(sysText) > budget * 0.6) sysText = sysText.slice(0, Math.floor(budget * 0.6 * 3));
   if (localStorage.getItem("wl_adult") === "1") sysText += (sysText ? "\n\n" : "") + ADULT_NOTE;
@@ -588,7 +622,7 @@ function prep(body){
   if (!kept.length || kept[0].role !== "user") kept.unshift({ role: "user", content: "(continue)" });
   const messages = (sysText ? [{ role: "system", content: sysText }] : []).concat(kept);
   const p = { messages, max_tokens: maxTok, stream: true };
-  for (const k of ["temperature", "top_p", "frequency_penalty", "presence_penalty", "seed"]) {
+  for (const k of (isIOS ? ["temperature", "top_p"] : ["temperature", "top_p", "frequency_penalty", "presence_penalty", "seed"])) {
     if (typeof body[k] === "number") p[k] = body[k];
   }
   if (typeof p.temperature === "number") p.temperature = Math.min(2, Math.max(0, p.temperature));
