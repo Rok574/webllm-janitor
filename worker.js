@@ -275,6 +275,14 @@ const PAGE = String.raw`<!doctype html>
       <option value="3000">3000 tokens</option>
       <option value="0">Auto (model maximum)</option>
     </select>
+    <label for="tcap">Randomness cap (small models need a low one)</label>
+    <select id="tcap">
+      <option value="0.4">0.4 (very steady)</option>
+      <option value="0.6">0.6</option>
+      <option value="0.7">0.7 (recommended)</option>
+      <option value="0.9">0.9</option>
+      <option value="0">Off (use Janitor's setting)</option>
+    </select>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
       <button class="ghost" id="testchat">Test a short chat</button>
@@ -392,6 +400,8 @@ function syncPlim(){
   $("plim").value = v;
 }
 syncPlim();
+$("tcap").value = localStorage.getItem("wl_tcap") || "0.7";
+$("tcap").onchange = () => localStorage.setItem("wl_tcap", $("tcap").value);
 $("plim").onchange = () => localStorage.setItem("wl_plim", $("plim").value);
 $("viaWorker").checked = localStorage.getItem("wl_proxy") === "1";
 $("viaWorker").onchange = () => localStorage.setItem("wl_proxy", $("viaWorker").checked ? "1" : "0");
@@ -671,6 +681,11 @@ function prep(body){
     if (typeof body[k] === "number") p[k] = body[k];
   }
   if (typeof p.temperature === "number") p.temperature = Math.min(2, Math.max(0, p.temperature));
+  const cap = parseFloat(localStorage.getItem("wl_tcap") || "0.7") || 0;
+  if (cap > 0) {
+    p.temperature = Math.min(typeof p.temperature === "number" ? p.temperature : cap, cap);
+    p.top_p = Math.min(typeof p.top_p === "number" ? p.top_p : 1, 0.9);
+  }
   if (body.stop) p.stop = Array.isArray(body.stop) ? body.stop.slice(0, 4) : [body.stop];
   return p;
 }
