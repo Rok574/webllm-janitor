@@ -278,6 +278,7 @@ const PAGE = String.raw`<!doctype html>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
       <button class="ghost" id="testchat">Test a short chat</button>
+      <button class="ghost" id="findlim">Find my safe prompt limit</button>
       <button class="ghost" id="probe">Test connection</button>
     </div>
     <progress id="bar" max="1" value="0" hidden></progress>
@@ -383,7 +384,14 @@ const all = (webllm.prebuiltAppConfig.model_list || []).filter((m) => {
 $("compat").checked = localStorage.getItem("wl_compat") === "1";
 $("compat").onchange = () => { localStorage.setItem("wl_compat", $("compat").checked ? "1" : "0"); localStorage.removeItem("wl_model"); location.reload(); };
 function plimVal(){ const v = localStorage.getItem("wl_plim"); return v === null ? (isIOS ? 1000 : 0) : (parseInt(v, 10) || 0); }
-$("plim").value = String(plimVal());
+function syncPlim(){
+  const v = String(plimVal());
+  if (![...$("plim").options].some((o) => o.value === v)) {
+    const o = document.createElement("option"); o.value = v; o.textContent = v + " tokens (measured)"; $("plim").appendChild(o);
+  }
+  $("plim").value = v;
+}
+syncPlim();
 $("plim").onchange = () => localStorage.setItem("wl_plim", $("plim").value);
 $("viaWorker").checked = localStorage.getItem("wl_proxy") === "1";
 $("viaWorker").onchange = () => localStorage.setItem("wl_proxy", $("viaWorker").checked ? "1" : "0");
@@ -552,6 +560,43 @@ $("testchat").onclick = async () => {
   $("testchat").disabled = false;
 };
 
+// ---- Finds the biggest prompt this device's GPU survives ----
+$("findlim").onclick = async () => {
+  if (!engine) { $("prog").textContent = "Load a model first."; return; }
+  $("findlim").disabled = true; $("testchat").disabled = true; $("go").disabled = true;
+  const top = Math.floor(CTX * 0.7) - 100 - 48;
+  const sizes = [50, 300, 600, 900, 1200, 1600, 2000, 2600, 3200].filter((n) => n <= top);
+  const filler = "The quick brown fox jumps over the lazy dog. ";
+  let safe = 0;
+  for (const n of sizes) {
+    $("prog").textContent = "Testing a " + n + " token prompt. If the GPU crashes the page reloads by itself...";
+    const text = filler.repeat(Math.ceil(n * 4 / filler.length)).slice(0, n * 4);
+    try {
+      const st = await engine.chat.completions.create({
+        messages: [{ role: "system", content: "You are a helpful assistant." }, { role: "user", content: text + "\n\nReply with the word OK." }],
+        max_tokens: 8, temperature: 0.7, stream: true,
+      });
+      for await (const c of st) { /* just drain */ }
+      safe = n;
+      log("Prompt test " + n + " OK");
+    } catch (e) {
+      const lim = safe || 50;
+      localStorage.setItem("wl_plim", String(lim));
+      localStorage.setItem("wl_autoload", "1");
+      localStorage.setItem("wl_note", safe
+        ? "GPU crashed at about " + n + " tokens. Prompt limit is now " + lim + ". Try Janitor AI again."
+        : "GPU crashed even on a 50 token streamed request, so length is not the only problem. Tell Claude.");
+      log("Prompt test crashed at " + n + ": " + String((e && e.message) || e));
+      setTimeout(() => location.reload(), 1200);
+      return;
+    }
+  }
+  localStorage.setItem("wl_plim", String(safe));
+  syncPlim();
+  $("prog").textContent = "Every size up to " + safe + " tokens worked. Prompt limit set to " + safe + ". If Janitor AI still crashes, tell Claude.";
+  $("findlim").disabled = false; $("testchat").disabled = false; $("go").disabled = false;
+};
+
 // ---- Keep screen on ----
 let lock = null;
 async function keepAwake(){
@@ -673,6 +718,9 @@ async function run(id, body){
   current = null;
   aborted.delete(id);
 }
+
+const wlNote = localStorage.getItem("wl_note");
+if (wlNote) { localStorage.removeItem("wl_note"); $("gpuMsg").textContent = wlNote; }
 
 // After a GPU crash the page reloads itself and loads the (cached) model again.
 if (localStorage.getItem("wl_autoload") === "1") {
