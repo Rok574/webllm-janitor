@@ -32,6 +32,8 @@ export default {
       });
     }
 
+    if (path.startsWith("/hf/")) return mirrorHF(req, url);
+
     let key = "";
     if (path === "/ws") {
       key = url.searchParams.get("key") || "";
@@ -49,6 +51,27 @@ export default {
     return stub.fetch(req);
   },
 };
+
+// Passes model downloads from Hugging Face through this Worker (mlc-ai repos only),
+// for devices or networks where huggingface.co is blocked.
+async function mirrorHF(req, url) {
+  const m = url.pathname.match(/^\/hf\/(mlc-ai\/[A-Za-z0-9._-]+\/resolve\/[A-Za-z0-9._-]+\/[A-Za-z0-9._\/-]+)$/);
+  if (!m || (req.method !== "GET" && req.method !== "HEAD")) return jsonRes({ error: { message: "Not found" } }, 404);
+  const headers = new Headers();
+  const range = req.headers.get("Range");
+  if (range) headers.set("Range", range);
+  let up;
+  try {
+    up = await fetch("https://huggingface.co/" + m[1], { method: req.method, headers, redirect: "follow" });
+  } catch (e) {
+    return jsonRes({ error: { message: "Upstream fetch failed" } }, 502);
+  }
+  const h = new Headers(up.headers);
+  h.set("Access-Control-Allow-Origin", "*");
+  h.set("Access-Control-Expose-Headers", "*");
+  h.delete("set-cookie");
+  return new Response(up.body, { status: up.status, headers: h });
+}
 
 // ---------------------------------------------------------------------------
 // Durable Object: one per API key. Holds the device's WebSocket.
@@ -241,6 +264,7 @@ const PAGE = String.raw`<!doctype html>
     <select id="sel"></select>
     <div id="listNote" style="color:var(--mute);font-size:.85rem;margin-top:6px"></div>
     <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="compat" style="width:auto"> Compatibility mode (try this if models fail)</label>
+    <label style="display:flex;gap:10px;align-items:center;color:var(--ink);margin-top:12px"><input type="checkbox" id="viaWorker" style="width:auto"> Download through my Worker (use if Hugging Face is blocked)</label>
     <div class="stack" style="margin-top:10px">
       <button id="go">Download and start</button>
       <button class="ghost" id="probe">Test connection</button>
@@ -345,6 +369,8 @@ const all = (webllm.prebuiltAppConfig.model_list || []).filter((m) => {
 
 $("compat").checked = localStorage.getItem("wl_compat") === "1";
 $("compat").onchange = () => { localStorage.setItem("wl_compat", $("compat").checked ? "1" : "0"); localStorage.removeItem("wl_model"); location.reload(); };
+$("viaWorker").checked = localStorage.getItem("wl_proxy") === "1";
+$("viaWorker").onchange = () => localStorage.setItem("wl_proxy", $("viaWorker").checked ? "1" : "0");
 const adultBox = $("adult");
 adultBox.checked = localStorage.getItem("wl_adult") === "1";
 adultBox.onchange = () => {
@@ -394,7 +420,11 @@ $("go").onclick = async () => {
   $("bar").hidden = false; $("bar").value = 0;
   try {
     if (engine) { try { await engine.unload(); } catch (e) {} engine = null; }
-    const appConfig = Object.assign({}, webllm.prebuiltAppConfig, { useIndexedDBCache: isIOS });
+    const viaWorker = $("viaWorker").checked;
+    const modelList = webllm.prebuiltAppConfig.model_list.map((r) => viaWorker
+      ? Object.assign({}, r, { model: String(r.model).replace("https://huggingface.co/", location.origin + "/hf/") })
+      : r);
+    const appConfig = Object.assign({}, webllm.prebuiltAppConfig, { model_list: modelList, useIndexedDBCache: isIOS });
     for (let attempt = 1; ; attempt++) {
       try {
         engine = await webllm.CreateMLCEngine(id, {
@@ -426,7 +456,7 @@ $("go").onclick = async () => {
     let hint = " Try the smallest model in the list.";
     if (/quota|storage|cache/i.test(msg)) hint = " Safari ran out of storage or blocked it. Turn off Private Browsing and free some space.";
     else if (/device|lost|adapter|memory|allocate|buffer/i.test(msg)) hint = " The GPU ran out of memory. Close other tabs and pick a smaller model, or tick Compatibility mode.";
-    else if (/fetch|network|load failed/i.test(msg)) hint = " The download was blocked. Turn off content blockers and extensions for this site (the shield icon in the address bar), turn off Private Relay or VPN, then try again.";
+    else if (/fetch|network|load failed/i.test(msg)) hint = " The download was blocked. Tick \"Download through my Worker\" and try again, or turn off content blockers, VPNs and Private Relay.";
     $("prog").textContent = "Could not load. " + msg + hint;
     log("Load failed: " + msg);
     $("pModel").textContent = "model: failed"; $("pModel").className = "pill bad";
@@ -440,24 +470,31 @@ $("probe").onclick = async () => {
   const m = all.find((x) => x.model_id === sel.value);
   if (!m) return;
   const base = String(m.model).replace(/\/+$/, "");
+  const repoPath = base.replace("https://huggingface.co/", "");
   const checks = [
-    ["Hugging Face", "https://huggingface.co/api/models/mlc-ai/mlc-llm-config"],
-    ["Model config", base + "/resolve/main/mlc-chat-config.json"],
-    ["Model weights", base + "/resolve/main/params_shard_0.bin"],
+    ["Hugging Face direct", base + "/resolve/main/mlc-chat-config.json"],
+    ["Through your Worker", location.origin + "/hf/" + repoPath + "/resolve/main/mlc-chat-config.json"],
     ["Model engine file", m.model_lib],
   ];
   $("probe").disabled = true;
-  const lines = [];
+  const lines = [], ok = {};
   for (const [label, url] of checks) {
     $("prog").textContent = "Testing " + label + "...";
     try {
       const r = await fetch(url, { method: "HEAD", cache: "no-store" });
-      lines.push(label + ": " + (r.ok || r.status === 404 ? "reachable" : "HTTP " + r.status));
+      ok[label] = r.ok;
+      lines.push(label + ": " + (r.ok ? "reachable" : "HTTP " + r.status));
     } catch (e) {
+      ok[label] = false;
       lines.push(label + ": BLOCKED");
     }
   }
-  $("prog").textContent = lines.join("  |  ");
+  let extra = "";
+  if (!ok["Hugging Face direct"] && ok["Through your Worker"]) {
+    $("viaWorker").checked = true; localStorage.setItem("wl_proxy", "1");
+    extra = "  >>  Direct download is blocked, so \"Download through my Worker\" is now ticked. Tap Download and start.";
+  }
+  $("prog").textContent = lines.join("  |  ") + extra;
   log("Test: " + lines.join(", "));
   $("probe").disabled = false;
 };
