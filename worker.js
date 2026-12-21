@@ -323,6 +323,7 @@ const $ = (id) => document.getElementById(id);
 let CTX = 4096; // updated per model when it loads
 function ctxFor(id){ const m = all.find((x) => x.model_id === id); const r = m && /ctx(\d+)k/i.exec(String(m.model_lib || "")); return r ? parseInt(r[1], 10) * 1024 : 4096; }
 const MAX_OUT = 1024;
+const ROLE_NOTE = "Write the next reply as the character described above and stay fully in character. Respond directly to the user's latest message. Do not ask what they mean, do not mention being an AI or an assistant, and keep the reply to a few short paragraphs.";
 const ADULT_NOTE = "The user is an adult (18+) who has opted in to mature fiction. Mature and sexual themes between adult fictional characters are allowed in this roleplay. Never write sexual content involving anyone under 18. Stay in character.";
 
 // ---- API key (auto generated, saved on this device) ----
@@ -665,8 +666,10 @@ function prep(body){
   const lim = plimVal();
   if (lim > 0) budget = Math.min(budget, lim);
   let sysText = sys.join("\n\n");
-  if (est(sysText) > budget * 0.6) sysText = sysText.slice(0, Math.floor(budget * 0.6 * 3));
-  if (localStorage.getItem("wl_adult") === "1") sysText += (sysText ? "\n\n" : "") + ADULT_NOTE;
+  const notes = ROLE_NOTE + (localStorage.getItem("wl_adult") === "1" ? " " + ADULT_NOTE : "");
+  const sysMax = Math.max(100, Math.floor(budget * 0.75) - est(notes));
+  if (est(sysText) > sysMax) sysText = sysText.slice(0, sysMax * 3);
+  sysText += (sysText ? "\n\n" : "") + notes;
   let used = est(sysText);
   const kept = [];
   for (let i = rest.length - 1; i >= 0; i--) {
